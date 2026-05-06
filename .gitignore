@@ -1,0 +1,33 @@
+# Environment
+.env
+venv/
+env/
+.venv/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Outputs (intermediate processing)
+outputs/*.csv
+outputs/*.db
+outputs/*.json
+!outputs/.gitkeep
+
+# Streamlit
+.streamlit/secrets.toml
+
+# IDE
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
