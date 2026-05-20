@@ -38,10 +38,15 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.0-flash-exp").strip()
 FEATURE_EXTRACTION_MODE = os.getenv("FEATURE_EXTRACTION_MODE", "keyword").strip().lower()
 
+GOOGLE_MAPS_API_KEY = os.getenv(
+    "GOOGLE_MAPS_API_KEY",
+    ""
+).strip()
+
 # =============================================================================
 # Fitur target (sesuai proposal)
 # =============================================================================
-TARGET_FEATURES = [
+TARGET_FEATURES: list[str] = [
     "wifi",            # Ketersediaan WiFi
     "stopkontak",      # Ketersediaan stopkontak
     "kenyamanan",      # Tempat nyaman untuk belajar
