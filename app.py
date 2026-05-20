@@ -23,13 +23,18 @@ import plotly.express as px
 
 from src.config import (
     DATABASE_FILE, TARGET_FEATURES, FEATURE_LABELS, WILAYAH_BANDUNG,
-    GEMINI_API_KEY, FEATURE_EXTRACTION_MODE, RAW_DATASET,
+    GEMINI_API_KEY, FEATURE_EXTRACTION_MODE,  GOOGLE_MAPS_API_KEY, RAW_DATASET,
     CLEANED_REVIEWS, SENTIMENT_REVIEWS, CAFE_FEATURES,
 )
 from src.database import load_cafe_features, load_reviews_for_cafe, get_database_stats
 from src.recommender import UserPreference, recommend, explain_match
 from src.query_parser import parse_query
 
+from src.google_maps import (
+    search_place,
+    build_maps_link,
+    get_map_df,
+)
 
 # =============================================================================
 # Page Config
@@ -72,7 +77,7 @@ def sidebar_nav() -> str:
 
     page = st.sidebar.radio(
         "Navigasi",
-        ["🏠 Beranda", "💬 Cari dengan Teks", "🔍 Cari (Form)", "📋 Detail Kafe", "📊 Analytics", "ℹ️ Tentang"],
+        ["🏠 Beranda", "💬 Cari Kafe", "📋 Detail Kafe", "📊 Analytics", "ℹ️ Tentang"],
     )
 
     st.sidebar.markdown("---")
@@ -81,13 +86,40 @@ def sidebar_nav() -> str:
     st.sidebar.markdown("### Status Setup")
     db_ok = DATABASE_FILE.exists()
     st.sidebar.markdown(f"{'✅' if db_ok else '❌'} Database `{DATABASE_FILE.name}`")
-
+    
+    # Gemini status
     if GEMINI_API_KEY:
-        st.sidebar.markdown(f"✅ Gemini API Key dikonfigurasi")
-        st.sidebar.markdown(f"⚙️ Mode: `{FEATURE_EXTRACTION_MODE}`")
-    else:
-        st.sidebar.markdown("⚠️ Gemini API Key kosong (pakai keyword saja)")
 
+        st.sidebar.markdown(
+            "✅ Gemini API aktif"
+        )
+
+        st.sidebar.markdown(
+            f"⚙️ Mode: "
+            f"`{FEATURE_EXTRACTION_MODE}`"
+        )
+
+    else:
+
+        st.sidebar.markdown(
+            "⚠️ Gemini API kosong "
+            "(pakai keyword)"
+        )
+
+
+    # Google Maps status
+
+    if GOOGLE_MAPS_API_KEY:
+
+        st.sidebar.markdown(
+            "✅ Google Maps API aktif"
+        )
+
+    else:
+
+        st.sidebar.markdown(
+            "⚠️ Google Maps API kosong"
+        )
     st.sidebar.markdown("---")
     st.sidebar.caption("Kelompok 30 - Capstone Project")
     return page
@@ -176,7 +208,7 @@ def page_home(df: pd.DataFrame, stats: dict):
 
 
 # =============================================================================
-# Halaman: Cari dengan Teks (NLP)
+# Halaman: Cari Kafe
 # =============================================================================
 EXAMPLE_QUERIES = [
     "Saya cari kafe yang tenang ada wifi dan stopkontak buat skripsian di Bandung Utara",
@@ -193,14 +225,75 @@ def _render_recommendations(results: pd.DataFrame, user_pref: UserPreference, ke
         st.warning("Tidak ada kafe yang cocok. Coba kurangi filter atau ubah kata kunci.")
         return
 
-    for i, row in results.iterrows():
+    for i, (_, row) in enumerate(
+        results.iterrows()
+    ):
         with st.container(border=True):
             col_a, col_b = st.columns([3, 1])
             with col_a:
-                st.markdown(f"### {i+1}. {row['place_name']}")
-                st.markdown(f"📍 **Lokasi:** {row['lokasi']}")
-                for r in explain_match(row, user_pref):
-                    st.markdown(f"  • {r}")
+                st.markdown(
+                    f"### {i+1}. {row['place_name']}"
+                )
+
+                st.markdown(
+                    f"📍 **Lokasi:** {row['lokasi']}"
+                )
+
+                # =====================================
+                # Google Maps API integration
+                # =====================================
+
+                maps_data = search_place(
+                    row["place_name"],
+                    row["lokasi"]
+                )
+
+                if maps_data:
+
+                    st.caption(
+                        f"🗺 {maps_data.get('address','-')}"
+                    )
+
+                    st.caption(
+                        f"⭐ Google Maps Rating: "
+                        f"{maps_data.get('rating','-')}"
+                    )
+
+                    map_df = get_map_df(
+                        maps_data.get("lat"),
+                        maps_data.get("lng")
+                    )
+
+                    if map_df is not None:
+
+                        st.map(
+                            map_df,
+                            zoom=15,
+                            use_container_width=True,
+                        )
+
+                    maps_link = build_maps_link(
+                        maps_data.get("lat"),
+                        maps_data.get("lng")
+                    )
+
+                    if maps_link:
+
+                        st.link_button(
+                            "📍 Buka di Google Maps",
+                            maps_link,
+                            key=f"maps_{i}"
+                        )
+
+                # =====================================
+
+                for r in explain_match(
+                    row,
+                    user_pref
+                ):
+                    st.markdown(
+                        f"• {r}"
+                    )
             with col_b:
                 st.metric("⭐ Match", f"{row['match_score']:.0%}")
                 st.metric("📊 Rating", f"{row['avg_rating']:.2f}/5" if pd.notna(row['avg_rating']) else "—")
@@ -230,10 +323,30 @@ def page_text_search(df: pd.DataFrame):
     )
 
     # Tombol contoh untuk quick-fill
-    cols = st.columns(min(3, len(EXAMPLE_QUERIES)))
-    for i, ex in enumerate(EXAMPLE_QUERIES[:3]):
-        if cols[i].button(f"💡 {ex[:50]}{'...' if len(ex) > 50 else ''}", key=f"ex_{i}", use_container_width=True):
-            st.session_state["text_query"] = ex
+    cols = st.columns(
+        min(
+            3,
+            len(EXAMPLE_QUERIES)
+        )
+    )
+
+    for i, ex in enumerate(
+        EXAMPLE_QUERIES[:3]
+    ):
+
+        if cols[i].button(
+            f"💡 {ex[:50]}"
+            f"{'...' if len(ex)>50 else ''}",
+            key=f"ex_{i}",
+            use_container_width=True,
+        ):
+
+            # langsung isi text area
+            st.session_state[
+                "text_query_input"
+            ] = ex
+
+            st.rerun()
 
     # Mode parser
     has_gemini = bool(GEMINI_API_KEY)
@@ -241,8 +354,11 @@ def page_text_search(df: pd.DataFrame):
     with col_q:
         query = st.text_area(
             "Deskripsikan kafe yang Anda cari",
-            value=st.session_state.get("text_query", ""),
-            placeholder="Contoh: cafe tenang, ada wifi & stopkontak, di Bandung Utara, harga terjangkau...",
+            placeholder=
+            (
+                "Contoh: cafe tenang, "
+                "ada wifi & stopkontak..."
+            ),
             height=100,
             key="text_query_input",
         )
@@ -310,102 +426,6 @@ def page_text_search(df: pd.DataFrame):
 
 
 # =============================================================================
-# Halaman: Cari Rekomendasi
-# =============================================================================
-def page_search(df: pd.DataFrame):
-    st.title("🔍 Cari Rekomendasi Kafe")
-    st.markdown(
-        "Masukkan preferensi Anda di sidebar, sistem akan menampilkan kafe terbaik."
-    )
-
-    with st.form("search_form"):
-        col1, col2 = st.columns(2)
-
-        with col1:
-            st.subheader("📍 Filter Lokasi")
-            lokasi = st.multiselect(
-                "Wilayah Bandung",
-                WILAYAH_BANDUNG,
-                default=WILAYAH_BANDUNG,
-                help="Pilih satu atau lebih wilayah",
-            )
-            min_rating = st.slider(
-                "Rating minimum", 0.0, 5.0, 4.0, 0.1,
-                help="Hanya kafe dengan rating rata-rata di atas ini",
-            )
-            min_reviews = st.slider(
-                "Minimum jumlah review", 0, 100, 10, 5,
-                help="Filter kafe yang punya cukup review (lebih reliable)",
-            )
-
-        with col2:
-            st.subheader("☕ Preferensi Fasilitas")
-            st.caption("Geser ke kanan untuk fitur yang penting bagi Anda")
-            features = {}
-            for feat in TARGET_FEATURES:
-                label = FEATURE_LABELS.get(feat, feat)
-                features[feat] = st.slider(label, 0.0, 1.0, 0.5, 0.1, key=f"pref_{feat}")
-
-        top_n = st.slider("Jumlah rekomendasi", 3, 20, 10)
-        submitted = st.form_submit_button("🚀 Cari Rekomendasi", type="primary", use_container_width=True)
-
-    if not submitted:
-        st.info("👆 Atur preferensi di atas lalu tekan **Cari Rekomendasi**")
-        return
-
-    user_pref = UserPreference(
-        features=features,
-        lokasi=lokasi if lokasi else None,
-        min_rating=min_rating,
-        min_reviews=min_reviews,
-    )
-
-    with st.spinner("Mencari kafe terbaik untuk Anda..."):
-        results = recommend(df, user_pref, top_n=top_n)
-
-    if len(results) == 0:
-        st.warning("Tidak ada kafe yang cocok dengan filter Anda. Coba kurangi filter rating atau lokasi.")
-        return
-
-    st.success(f"✅ Ditemukan **{len(results)} kafe** yang cocok!")
-
-    # Tampilkan dalam bentuk card
-    for i, row in results.iterrows():
-        with st.container(border=True):
-            col_a, col_b = st.columns([3, 1])
-            with col_a:
-                st.markdown(f"### {i+1}. {row['place_name']}")
-                st.markdown(f"📍 **Lokasi:** {row['lokasi']}")
-
-                reasons = explain_match(row, user_pref)
-                for r in reasons:
-                    st.markdown(f"  • {r}")
-
-            with col_b:
-                st.metric("⭐ Match Score", f"{row['match_score']:.2%}")
-                st.metric("📊 Avg Rating", f"{row['avg_rating']:.2f}/5" if pd.notna(row['avg_rating']) else "—")
-                st.caption(f"💬 {int(row['n_reviews'])} review")
-
-            # Bar chart fitur kafe
-            with st.expander("Lihat detail fitur"):
-                feat_data = pd.DataFrame({
-                    "Fitur": [FEATURE_LABELS.get(f, f) for f in TARGET_FEATURES],
-                    "Skor": [row.get(f, 0) for f in TARGET_FEATURES],
-                })
-                fig = px.bar(
-                    feat_data, x="Skor", y="Fitur", orientation="h",
-                    range_x=[0, 1],
-                    color="Skor", color_continuous_scale="ylorbr",
-                )
-                fig.update_layout(showlegend=False, height=350)
-                st.plotly_chart(fig, use_container_width=True, key=f"chart_{i}")
-
-                if st.button(f"📋 Lihat ulasan {row['place_name']}", key=f"rev_{i}"):
-                    st.session_state["selected_cafe"] = row["place_name"]
-                    st.rerun()
-
-
-# =============================================================================
 # Halaman: Detail Kafe
 # =============================================================================
 def page_detail(df: pd.DataFrame):
@@ -450,7 +470,9 @@ def page_detail(df: pd.DataFrame):
 
     # Ulasan
     st.subheader("💬 Ulasan Pengguna")
-    reviews = load_reviews(selected_cafe)
+    reviews = load_reviews(
+        selected_cafe or ""
+    )
     if len(reviews) == 0:
         st.info("Tidak ada ulasan")
         return
@@ -538,7 +560,9 @@ def page_analytics(df: pd.DataFrame):
     selected_feat = st.selectbox(
         "Pilih fitur",
         TARGET_FEATURES,
-        format_func=lambda f: FEATURE_LABELS.get(f, f),
+        format_func=lambda f:
+            FEATURE_LABELS.get(f)
+            or str(f),
     )
     top10 = df.nlargest(10, selected_feat)[
         ["place_name", "lokasi", selected_feat, "avg_rating", "n_reviews"]
@@ -623,16 +647,11 @@ def main():
 
     if page == "🏠 Beranda":
         page_home(df, stats)
-    elif page == "💬 Cari dengan Teks":
+    elif page == "💬 Cari Kafe":
         if len(df) == 0:
             st.error("Database kosong. Jalankan `python scripts/run_all.py` terlebih dahulu.")
         else:
             page_text_search(df)
-    elif page == "🔍 Cari (Form)":
-        if len(df) == 0:
-            st.error("Database kosong. Jalankan `python scripts/run_all.py` terlebih dahulu.")
-        else:
-            page_search(df)
     elif page == "📋 Detail Kafe":
         if len(df) == 0:
             st.error("Database kosong. Jalankan `python scripts/run_all.py` terlebih dahulu.")
