@@ -1,23 +1,20 @@
 """
 Sentiment Analysis untuk Ulasan Bahasa Indonesia.
 
-Pendekatan: IndoBERT (Machine Learning)
------------------------------------------
-Menggunakan model IndoBERT yang sudah di-fine-tune untuk sentiment analysis
-pada teks Bahasa Indonesia. Model diambil dari HuggingFace:
+Pendekatan: IndoBERT + Kalibrasi Rating (Opsi C)
+-------------------------------------------------
+Model: mdhugol/indonesia-bert-sentiment-classification
 
-    ayameRushia/bert-base-indonesian-1.5G-sentiment-analysis-smsa
+Label model:
+    LABEL_0 -> positive
+    LABEL_1 -> neutral
+    LABEL_2 -> negative
 
-Model ini mengeluarkan label:
-    - positif  -> dipetakan ke "positive"
-    - netral   -> dipetakan ke "neutral"
-    - negatif  -> dipetakan ke "negative"
-
-Catatan penggunaan:
-- Model dimuat secara lazy (saat pertama kali dibutuhkan) untuk efisiensi.
-- Inferensi dilakukan secara batch untuk performa optimal.
-- Teks yang dikirim sebaiknya BELUM di-stopword/stem agar BERT dapat
-  menangkap konteks kalimat dengan baik.
+Kalibrasi Rating (Opsi C):
+  1. confidence < threshold          -> pakai rating
+  2. rating >=4 tapi model=negative  -> override positive
+  3. rating <=2 tapi model=positive  -> override negative
+  4. selain itu                      -> percaya model
 """
 
 from __future__ import annotations
@@ -28,48 +25,77 @@ from typing import List, Optional, Tuple
 
 import pandas as pd
 
-# Sembunyikan pesan warning yang tidak kritis dari transformers
 warnings.filterwarnings("ignore", category=FutureWarning, module="transformers")
 
-# =============================================================================
-# Konfigurasi Model
-# =============================================================================
-MODEL_NAME = "ayameRushia/bert-base-indonesian-1.5G-sentiment-analysis-smsa"
-
-# Maksimum panjang token yang dikirim ke model (IndoBERT: maks 512)
+# ---------------------------------------------------------------------------
+# Konfigurasi
+# ---------------------------------------------------------------------------
+MODEL_NAME = "mdhugol/indonesia-bert-sentiment-classification"
 MAX_LENGTH = 128
-
-# Ukuran batch untuk inferensi (turunkan jika OOM di GPU/CPU RAM terbatas)
 BATCH_SIZE = 32
+CONFIDENCE_THRESHOLD = 0.60
 
-# Pemetaan label model -> label sistem
 LABEL_MAP = {
-    "positif": "positive",
-    "netral":  "neutral",
-    "negatif": "negative",
-    # Cadangan jika model menggunakan label numerik (LABEL_0, LABEL_1, dst.)
-    "LABEL_0": "negative",
+    "LABEL_0": "positive",
     "LABEL_1": "neutral",
-    "LABEL_2": "positive",
+    "LABEL_2": "negative",
+    "positif":  "positive",
+    "netral":   "neutral",
+    "negatif":  "negative",
     "positive": "positive",
     "neutral":  "neutral",
     "negative": "negative",
 }
 
-# =============================================================================
+# ---------------------------------------------------------------------------
+# Kalibrasi Rating
+# ---------------------------------------------------------------------------
+
+def _rating_to_sentiment(rating: float) -> str:
+    """Konversi rating bintang (1-5) ke label sentimen."""
+    if rating >= 4.0:
+        return "positive"
+    elif rating <= 2.0:
+        return "negative"
+    else:
+        return "neutral"
+
+
+def _calibrate(
+    model_label: str,
+    model_score: float,
+    rating: Optional[float],
+) -> Tuple[str, float]:
+    """
+    Gabungkan prediksi model dengan sinyal rating.
+    Kembalikan (final_label, final_score).
+    Score 1.0 menandai prediksi berasal dari kalibrasi rating.
+    """
+    if rating is None or (isinstance(rating, float) and pd.isna(rating)):
+        return model_label, model_score
+
+    # Confidence terlalu rendah -> sepenuhnya pakai rating
+    if model_score < CONFIDENCE_THRESHOLD:
+        return _rating_to_sentiment(rating), 1.0
+
+    # Rating sangat bertentangan dengan model
+    if rating >= 4.0 and model_label == "negative":
+        return "positive", 1.0
+    if rating <= 2.0 and model_label == "positive":
+        return "negative", 1.0
+
+    return model_label, model_score
+
+
+# ---------------------------------------------------------------------------
 # Lazy Model Loader
-# =============================================================================
-_pipeline = None  # Cache global pipeline
+# ---------------------------------------------------------------------------
+_pipeline = None
 
 
 def _get_pipeline():
-    """
-    Muat model IndoBERT secara lazy (hanya dimuat sekali).
-
-    Menggunakan HuggingFace `pipeline` agar portabel di CPU maupun GPU.
-    """
+    """Muat model IndoBERT sekali, cache global."""
     global _pipeline
-
     if _pipeline is not None:
         return _pipeline
 
@@ -77,24 +103,19 @@ def _get_pipeline():
         from transformers import pipeline as hf_pipeline
     except ImportError as exc:
         raise ImportError(
-            "Library 'transformers' belum terpasang.\n"
+            "transformers belum terpasang.\n"
             "Jalankan: pip install transformers torch sentencepiece"
         ) from exc
 
     import importlib
-
     try:
         torch = importlib.import_module("torch")
     except ImportError as exc:
-        raise ImportError(
-            "Library 'torch' belum terpasang.\n"
-            "Jalankan: pip install torch"
-        ) from exc
+        raise ImportError("torch belum terpasang.\nJalankan: pip install torch") from exc
 
-    device = 0 if torch.cuda.is_available() else -1  # 0 = GPU, -1 = CPU
-    device_name = "GPU (CUDA)" if device == 0 else "CPU"
-    print(f"[IndoBERT] Memuat model dari: {MODEL_NAME}")
-    print(f"[IndoBERT] Device: {device_name}")
+    device = 0 if torch.cuda.is_available() else -1
+    print(f"[IndoBERT] Memuat model: {MODEL_NAME}")
+    print(f"[IndoBERT] Device: {'GPU (CUDA)' if device == 0 else 'CPU'}")
 
     _pipeline = hf_pipeline(
         task="text-classification",
@@ -105,140 +126,138 @@ def _get_pipeline():
         max_length=MAX_LENGTH,
         batch_size=BATCH_SIZE,
     )
-
     print("[IndoBERT] Model berhasil dimuat.")
     return _pipeline
 
 
-# =============================================================================
-# Preprocessing Ringan (khusus sebelum kirim ke BERT)
-# =============================================================================
+# ---------------------------------------------------------------------------
+# Preprocessing ringan (sebelum kirim ke BERT)
+# ---------------------------------------------------------------------------
+
 def _light_clean(text: str) -> str:
     """
-    Bersihkan teks secara minimal sebelum dikirim ke IndoBERT.
-
-    BERT sudah menangani konteks dengan baik, jadi kita TIDAK hapus
-    stopwords atau melakukan stemming. Hanya bersihkan noise teknis.
+    Bersihkan noise teknis minimal.
+    Emoji sengaja TIDAK dihapus agar BERT dapat membaca sinyal sentimen.
     """
     if not isinstance(text, str):
         return ""
     text = text.lower()
-    # Hapus URL
     text = re.sub(r"http\S+|www\.\S+", "", text)
-    # Hapus mention & hashtag
     text = re.sub(r"[@#]\w+", "", text)
-    # Hapus karakter non-alfanumerik kecuali spasi dan tanda baca umum
-    text = re.sub(r"[^\w\s.,!?]", " ", text)
-    # Normalisasi whitespace
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
 
-# =============================================================================
-# Fungsi Klasifikasi Tunggal
-# =============================================================================
+# ---------------------------------------------------------------------------
+# Klasifikasi tunggal
+# ---------------------------------------------------------------------------
+
 def classify_sentiment(
     text: str,
-    rating: Optional[float] = None,  # Diterima tapi diabaikan (IndoBERT only)
-    rating_weight: float = 1.5,       # Diterima tapi diabaikan (kompatibilitas)
+    rating: Optional[float] = None,
+    rating_weight: float = 1.5,
 ) -> Tuple[str, float]:
     """
-    Klasifikasi sentimen satu teks menggunakan IndoBERT.
+    Klasifikasi satu teks dengan IndoBERT + kalibrasi rating.
 
     Args:
-        text: teks ulasan (raw atau lightly cleaned)
-        rating: tidak digunakan (diabaikan, hanya untuk kompatibilitas API)
-        rating_weight: tidak digunakan (kompatibilitas)
+        text   : teks ulasan
+        rating : nilai bintang 1.0-5.0 (opsional, untuk kalibrasi)
 
     Returns:
-        (label, score) dimana:
-            label  in {"positive", "neutral", "negative"}
-            score  in [0.0, 1.0] (confidence dari model)
+        (label, score)  label in {positive, neutral, negative}
     """
     pipe = _get_pipeline()
     cleaned = _light_clean(text)
 
     if not cleaned:
+        if rating is not None and not pd.isna(rating):
+            return _rating_to_sentiment(rating), 1.0
         return "neutral", 0.0
 
     result = pipe(cleaned)[0]
-    raw_label = result.get("label", "netral")
+    raw_label = result.get("label", "LABEL_1")
     score = float(result.get("score", 0.0))
+    model_label = LABEL_MAP.get(raw_label, "neutral")
 
-    label = LABEL_MAP.get(raw_label, "neutral")
-    return label, round(score, 4)
+    return _calibrate(model_label, round(score, 4), rating)
 
 
-# =============================================================================
-# Fungsi Klasifikasi Batch (untuk DataFrame)
-# =============================================================================
-def _batch_predict(texts: List[str]) -> List[Tuple[str, float]]:
-    """
-    Jalankan inferensi IndoBERT secara batch.
+# ---------------------------------------------------------------------------
+# Batch prediction
+# ---------------------------------------------------------------------------
 
-    Args:
-        texts: list teks yang sudah di-light-clean
-
-    Returns:
-        List of (label, score)
-    """
+def _batch_predict(
+    texts: List[str],
+    ratings: Optional[List[Optional[float]]] = None,
+) -> List[Tuple[str, float]]:
+    """Inferensi batch + kalibrasi rating per elemen."""
     pipe = _get_pipeline()
-
-    # Ganti teks kosong dengan placeholder agar tidak error
     safe_texts = [t if t.strip() else "biasa" for t in texts]
-
     results = pipe(safe_texts)
 
     output = []
     for i, res in enumerate(results):
-        raw_label = res.get("label", "netral")
+        raw_label = res.get("label", "LABEL_1")
         score = float(res.get("score", 0.0))
-        label = LABEL_MAP.get(raw_label, "neutral")
+        model_label = LABEL_MAP.get(raw_label, "neutral")
 
-        # Jika teks asli kosong, kembalikan neutral
         if not texts[i].strip():
-            output.append(("neutral", 0.0))
-        else:
-            output.append((label, round(score, 4)))
+            r = ratings[i] if ratings else None
+            if r is not None and not pd.isna(r):
+                output.append((_rating_to_sentiment(r), 1.0))
+            else:
+                output.append(("neutral", 0.0))
+            continue
+
+        r = ratings[i] if ratings else None
+        final_label, final_score = _calibrate(model_label, round(score, 4), r)
+        output.append((final_label, final_score))
 
     return output
 
 
-# =============================================================================
-# Fungsi Utama: Analisis DataFrame
-# =============================================================================
+# ---------------------------------------------------------------------------
+# Analisis DataFrame (fungsi utama)
+# ---------------------------------------------------------------------------
+
 def analyze_dataframe(
     df: pd.DataFrame,
     text_col: str = "review_clean",
-    rating_col: str = "rating_num",  # Diterima tapi tidak digunakan
+    rating_col: str = "rating_num",
 ) -> pd.DataFrame:
     """
     Tambahkan kolom 'sentiment' dan 'sentiment_score' ke DataFrame
-    menggunakan IndoBERT.
-
-    Kolom yang dihasilkan:
-        - sentiment       : "positive" | "neutral" | "negative"
-        - sentiment_score : confidence score [0.0, 1.0]
+    menggunakan IndoBERT + kalibrasi rating (Opsi C).
 
     Args:
-        df        : DataFrame dengan kolom teks ulasan
-        text_col  : nama kolom teks (default: "review_clean")
-        rating_col: diabaikan di versi IndoBERT ini (kompatibilitas)
+        df         : DataFrame ulasan
+        text_col   : kolom teks ulasan
+        rating_col : kolom rating numerik untuk kalibrasi
 
     Returns:
-        DataFrame baru dengan kolom tambahan sentiment & sentiment_score.
+        DataFrame dengan kolom tambahan sentiment & sentiment_score.
     """
     df = df.copy()
     total = len(df)
-    print(f"[IndoBERT] Memulai sentiment analysis untuk {total:,} ulasan...")
-    print(f"[IndoBERT] Menggunakan kolom teks: '{text_col}'")
-    print(f"[IndoBERT] Batch size: {BATCH_SIZE} | Max token length: {MAX_LENGTH}")
 
-    # Ambil teks, bersihkan ringan
+    print(f"[IndoBERT] Memulai untuk {total:,} ulasan...")
+    print(f"[IndoBERT] Model       : {MODEL_NAME}")
+    print(f"[IndoBERT] Kolom teks  : '{text_col}'")
+    print(f"[IndoBERT] Kolom rating: '{rating_col}'")
+    print(f"[IndoBERT] Confidence threshold: {CONFIDENCE_THRESHOLD}")
+    print(f"[IndoBERT] Batch size: {BATCH_SIZE} | Max token: {MAX_LENGTH}")
+
     raw_texts: List[str] = df[text_col].fillna("").astype(str).tolist()
     cleaned_texts = [_light_clean(t) for t in raw_texts]
 
-    # Inferensi batch dengan progress
+    if rating_col in df.columns:
+        ratings: List[Optional[float]] = df[rating_col].tolist()
+        print("[IndoBERT] Rating tersedia: kalibrasi aktif.")
+    else:
+        ratings = [None] * total
+        print(f"[IndoBERT] Kolom '{rating_col}' tidak ditemukan; kalibrasi dinonaktifkan.")
+
     labels: List[str] = []
     scores: List[float] = []
 
@@ -254,8 +273,7 @@ def analyze_dataframe(
 
     for start in batch_iter:
         end = min(start + BATCH_SIZE, total)
-        batch = cleaned_texts[start:end]
-        batch_results = _batch_predict(batch)
+        batch_results = _batch_predict(cleaned_texts[start:end], ratings[start:end])
         for lbl, sc in batch_results:
             labels.append(lbl)
             scores.append(sc)
@@ -263,35 +281,42 @@ def analyze_dataframe(
     df["sentiment"] = labels
     df["sentiment_score"] = scores
 
-    # Statistik distribusi
     dist = df["sentiment"].value_counts()
-    print("\n[IndoBERT] Distribusi sentimen hasil prediksi:")
+    n_cal = scores.count(1.0)
+    pct_cal = n_cal / total * 100
+
+    print("\n[IndoBERT] Distribusi sentimen final (model + kalibrasi rating):")
     for lbl, cnt in dist.items():
         pct = cnt / total * 100
-        print(f"  {lbl:10s} : {cnt:5,} ({pct:5.1f}%)")
+        bar = "X" * int(pct / 2)
+        print(f"  {lbl:10s}: {cnt:5,} ({pct:5.1f}%) {bar}")
+    print(f"\n  Dikalibrasi oleh rating: {n_cal:,} ({pct_cal:.1f}%)")
 
     return df
 
 
-# =============================================================================
-# Test cepat (jalankan langsung: python sentiment_analysis.py)
-# =============================================================================
+# ---------------------------------------------------------------------------
+# Quick test
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     samples = [
-        "tempat cozy nyaman kopi enak pelayan ramah recommended banget",
-        "mahal banget pelayanan sangat lama berisik sekali sangat kecewa",
-        "lumayan biasa standar harga sesuai tidak istimewa",
-        "wifi cepat banyak stopkontak nyaman buat belajar kerja",
-        "makanannya tidak enak dan tempatnya kotor, tidak akan balik lagi",
-        "suasana tenang, kopi enak, harga terjangkau, cocok untuk ngerjain tugas",
+        ("tempat cozy nyaman kopi enak pelayan ramah recommended banget", 5.0),
+        ("mahal banget pelayanan sangat lama berisik sekali sangat kecewa", 1.0),
+        ("lumayan biasa standar harga sesuai tidak istimewa", 3.0),
+        ("wifi cepat banyak stopkontak nyaman buat belajar kerja", 4.0),
+        ("makanannya tidak enak dan tempatnya kotor tidak akan balik lagi", 1.0),
+        ("suasana tenang kopi enak harga terjangkau cocok untuk ngerjain tugas", 5.0),
     ]
 
     print("=" * 65)
-    print("IndoBERT Sentiment Analysis — Quick Test")
-    print(f"Model: {MODEL_NAME}")
+    print("IndoBERT + Kalibrasi Rating -- Quick Test (Opsi C)")
+    print(f"Model             : {MODEL_NAME}")
+    print(f"Conf. threshold   : {CONFIDENCE_THRESHOLD}")
     print("=" * 65)
 
-    for text in samples:
-        label, score = classify_sentiment(text)
-        emoji = {"positive": "✅", "neutral": "➖", "negative": "❌"}.get(label, "?")
-        print(f"{emoji} [{label:8s} | conf={score:.4f}] {text!r}")
+    for text, rating in samples:
+        label, score = classify_sentiment(text, rating=rating)
+        mark = {"positive": "[+]", "neutral": "[-]", "negative": "[!]"}.get(label, "[?]")
+        note = " <kalibrasi rating>" if score == 1.0 else ""
+        print(f"{mark} {label:8s} conf={score:.4f} rating={rating}{note}")
+        print(f"    {text!r}")
